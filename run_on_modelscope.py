@@ -28,6 +28,8 @@ REL = "https://github.com/LAGcomcom/laya-trader-data/releases/download/clean-v1"
 LAYA_VER = os.environ.get("LAYA_VER", "0.4.31")
 BASE_MODEL = "convaiinnovations/laya"
 OLD_MODEL_REPO = "aa20080521/laya-trader-pnl"
+MS_OUT_REPO = os.environ.get("MS_OUT_REPO", "aa20080521/laya-trader-pnl-clean-v1")
+RAW_BASE = "https://raw.githubusercontent.com/LAGcomcom/laya-trader-data/main"
 
 
 def sh(cmd, check=True, env=None):
@@ -138,14 +140,39 @@ def cmd_diag():
     sh("python %s" % script, check=False, env=env)
 
 
+def fetch_trainer():
+    """拉取项目自带的训练脚本（pip 的 laya 包里没有 train_trader）。
+
+    train_trader.py 依赖同目录的 metrics.py，两个都要拉。
+    """
+    import urllib.error
+    import urllib.request
+    dst_dir = os.path.join(WORK, "trainer")
+    try:
+        os.makedirs(dst_dir, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit("无法创建 %s: %s" % (dst_dir, exc)) from exc
+    for nm in ("train_trader.py", "metrics.py"):
+        dst = os.path.join(dst_dir, nm)
+        if os.path.exists(dst) and os.path.getsize(dst) > 0:
+            print("trainer:", nm, "已存在", flush=True)
+            continue
+        url = "%s/%s" % (RAW_BASE, nm)
+        print("下载 trainer:", nm, flush=True)
+        try:
+            urllib.request.urlretrieve(url, dst)
+        except (urllib.error.URLError, OSError) as exc:
+            raise SystemExit("下载 %s 失败: %s" % (nm, exc)) from exc
+    return dst_dir
+
+
 def cmd_train():
     ensure_env()
     install()
     fetch_data()
     md = fetch_base()
+    trainer = fetch_trainer()
 
-    # 训练脚本从 laya 包里取，确保版本一致
-    sh("python -c \"import laya,os;print(os.path.dirname(laya.__file__))\"")
     out = os.path.join(WORK, "laya-trader-pnl-clean-v1")
     env = dict(os.environ,
                T_TRAIN=os.path.join(WORK, "train.jsonl"),
@@ -153,10 +180,70 @@ def cmd_train():
                T_META=os.path.join(WORK, "meta.jsonl"),
                T_OUT=out)
     print("训练输出:", out, flush=True)
-    sh("python -m laya.train_trader \"%s\" \"%s\" \"%s\""
-       % (md, out, os.path.join(WORK, "train.jsonl")), check=False, env=env)
-    print("\n完成。产物:", out, flush=True)
+    # train_trader.py 用 ``import metrics``，所以必须在该目录下执行
+    script = os.path.join(trainer, "train_trader.py")
+    rc = sh("cd \"%s\" && python \"%s\" \"%s\" \"%s\" \"%s\""
+            % (trainer, script, md, out, os.path.join(WORK, "train.jsonl")),
+            check=False, env=env)
+    print("\n训练进程退出码:", rc, flush=True)
     sh("ls -la %s" % out, check=False)
+
+    if rc != 0:
+        print("[warn] 训练非零退出，仍尝试上传已有产物", flush=True)
+    cmd_upload(out)
+
+
+def cmd_upload(model_dir=None):
+    """把训练产物传到 ModelScope，供后续评测/部署使用。
+
+    目标仓库由 MS_OUT_REPO 指定，默认 aa20080521/laya-trader-pnl-clean-v1。
+    需要 MS_TOKEN 环境变量（或 /opt/modelscope-keepwarm/ms_token）。
+    """
+    model_dir = model_dir or os.path.join(WORK, "laya-trader-pnl-clean-v1")
+    if not os.path.isdir(model_dir):
+        raise SystemExit("产物目录不存在: %s" % model_dir)
+    need = ["model.safetensors", "rl_agent_config.json", "train_log.json"]
+    missing = [n for n in need if not os.path.isfile(os.path.join(model_dir, n))]
+    if missing:
+        raise SystemExit("产物不完整，缺: %s" % ", ".join(missing))
+
+    token = os.environ.get("MS_TOKEN", "").strip()
+    if not token:
+        for p in ("/opt/modelscope-keepwarm/ms_token",
+                  os.path.expanduser("~/.modelscope/token")):
+            if os.path.isfile(p):
+                try:
+                    with open(p, encoding="utf-8") as fh:
+                        token = fh.read().strip()
+                except OSError:
+                    token = ""
+                if token:
+                    break
+    if not token:
+        print("[warn] 没有 MS_TOKEN，跳过上传。产物在:", model_dir, flush=True)
+        print("       下载方式: 打包后从 Notebook 界面下载", flush=True)
+        sh("cd \"%s\" && tar czf \"%s.tgz\" . && ls -la \"%s.tgz\""
+           % (WORK, model_dir, model_dir), check=False)
+        return
+
+    sh("pip install -q modelscope", check=False)
+    code = (
+        "from modelscope.hub.api import HubApi;\n"
+        "import os\n"
+        "api=HubApi(); api.login(token=os.environ['MS_TOKEN'])\n"
+        "repo=os.environ.get('MS_OUT_REPO','%s')\n"
+        "api.create_repo(repo, repo_type='model', visibility='public',"
+        " exist_ok=True, token=os.environ['MS_TOKEN'])\n"
+        "api.upload_folder(repo_id=repo, folder_path='%s',"
+        " repo_type='model', token=os.environ['MS_TOKEN'])\n"
+        "print('UPLOAD_OK', repo)\n" % (MS_OUT_REPO, model_dir)
+    )
+    env = dict(os.environ, MS_TOKEN=token, MS_OUT_REPO=MS_OUT_REPO)
+    try:
+        sh("python -c \"%s\"" % code.replace('"', '\\"'), check=False, env=env)
+    except OSError as exc:
+        print("[warn] 上传失败: %s" % exc, flush=True)
+        print("       产物仍在:", model_dir, flush=True)
 
 
 DIAG_SRC = r'''
@@ -251,12 +338,14 @@ def main():
         cmd_diag()
     elif cmd == "train":
         cmd_train()
+    elif cmd == "upload":
+        cmd_upload()
     elif cmd == "env":
         ensure_env()
         install()
         fetch_data()
     else:
-        raise SystemExit("用法: python run.py [diag|train|env]")
+        raise SystemExit("用法: python run.py [diag|train|upload|env]")
 
 
 if __name__ == "__main__":
