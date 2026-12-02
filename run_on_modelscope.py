@@ -27,6 +27,7 @@ WORK = "/mnt/workspace/laya-run"
 REL = "https://github.com/LAGcomcom/laya-trader-data/releases/download/clean-v1"
 LAYA_VER = os.environ.get("LAYA_VER", "0.4.31")
 BASE_MODEL = "convaiinnovations/laya"
+OLD_MODEL_REPO = "aa20080521/laya-trader-pnl"
 
 
 def sh(cmd, check=True, env=None):
@@ -38,7 +39,10 @@ def sh(cmd, check=True, env=None):
 
 
 def ensure_env():
-    os.makedirs(WORK, exist_ok=True)
+    try:
+        os.makedirs(WORK, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit("无法创建工作目录 %s: %s" % (WORK, exc)) from exc
     import torch
     print("torch", torch.__version__, "| cuda", torch.cuda.is_available(), flush=True)
     if torch.cuda.is_available():
@@ -62,8 +66,12 @@ def install():
 def fetch_data():
     import gzip
     import shutil
+    import urllib.error
     import urllib.request
-    os.makedirs(WORK, exist_ok=True)
+    try:
+        os.makedirs(WORK, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit("无法创建工作目录 %s: %s" % (WORK, exc)) from exc
     for nm in ("train", "eval", "meta", "test"):
         dst = os.path.join(WORK, nm + ".jsonl")
         if os.path.exists(dst) and os.path.getsize(dst) > 0:
@@ -72,10 +80,15 @@ def fetch_data():
         url = "%s/%s.jsonl.gz" % (REL, nm)
         tmp = dst + ".gz"
         print("下载", nm, "...", flush=True)
-        urllib.request.urlretrieve(url, tmp)
-        with gzip.open(tmp, "rb") as fi, open(dst, "wb") as fo:
-            shutil.copyfileobj(fi, fo, 1 << 20)
-        os.remove(tmp)
+        try:
+            urllib.request.urlretrieve(url, tmp)
+            with gzip.open(tmp, "rb") as fi, open(dst, "wb") as fo:
+                shutil.copyfileobj(fi, fo, 1 << 20)
+        except (urllib.error.URLError, OSError, EOFError) as exc:
+            raise SystemExit("下载/解压 %s 失败: %s" % (nm, exc)) from exc
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
         print(nm, round(os.path.getsize(dst) / 1e6, 1), "MB", flush=True)
 
 
@@ -95,13 +108,13 @@ def cmd_diag():
     install()
     fetch_data()
 
-    # 旧模型从 ModelScope 公开仓库拉（已验证可匿名下载）
+    # 旧模型从 ModelScope 公开仓库拉（仓库名是 laya-trader-pnl，不是 -model）
     model_dir = os.path.join(WORK, "old-model")
     if not os.path.isfile(os.path.join(model_dir, "model.safetensors")):
         sh("pip install -q modelscope")
         sh("python -c \"from modelscope import snapshot_download; "
-           "snapshot_download('aa20080521/laya-trader-pnl-model', "
-           "cache_dir='%s/ms')\"" % WORK, check=False)
+           "snapshot_download('%s', "
+           "cache_dir='%s/ms')\"" % (OLD_MODEL_REPO, WORK), check=False)
         # 找下载目录
         import glob
         hits = glob.glob(os.path.join(WORK, "ms", "**", "model.safetensors"), recursive=True)
@@ -110,12 +123,16 @@ def cmd_diag():
     print("old model dir:", model_dir, flush=True)
 
     if not os.path.isfile(os.path.join(model_dir, "model.safetensors")):
-        print("[skip] 拿不到旧模型权重，改为直接训练", flush=True)
-        return
+        raise SystemExit(
+            "拿不到旧模型权重，诊断无法进行。"
+            "请先确认 ModelScope 仓库 %s 可访问" % OLD_MODEL_REPO)
 
     script = os.path.join(WORK, "diag_old_only.py")
-    with open(script, "w", encoding="utf-8") as fh:
-        fh.write(DIAG_SRC)
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(DIAG_SRC)
+    except OSError as exc:
+        raise SystemExit("写 %s 失败: %s" % (script, exc)) from exc
     env = dict(os.environ, EVAL=os.path.join(WORK, "eval.jsonl"), OLD=model_dir,
                DIAG_N=os.environ.get("DIAG_N", "1200"))
     sh("python %s" % script, check=False, env=env)
